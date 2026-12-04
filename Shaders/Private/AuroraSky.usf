@@ -18,12 +18,38 @@
 #include "/Engine/Private/Common.ush"
 
 // ===========================================================================
-// 运行时 uniform（只有这 3 个）
+// 运行时 uniform
+//
+// 画面参数仍然是编译期常量，这里新增的 6 个 uniform 只服务于
+// 「UE 默认天空 → 星空」的擦除过渡（见文件末尾 NTA_ApplyReveal）：
+//
+//   DefaultSkyCube / DefaultSkySampler  运行时捕获下来的「UE 默认天空」cube
+//   DefaultSkyReady                     0 = 还没捕获好（此时输出纯星空，等于老行为）
+//   DefaultSkyScale                     默认天空的亮度倍率（对齐曝光用）
+//   RevealAngle                         星空区域的半角（弧度，0 = 全默认天空，PI = 全球星空）
+//   RevealSoftAngle                     软边宽度（弧度）
+//   RevealCenter                        擦除中心的**水平**方向（shader 的 Y-up 空间，只用到 x/z）
+//
+// ★ 为什么擦除放在这里而不是材质里：
+//   材质图无法打印中间值，六个探针全黑却查不出原因。而在这个计算着色器里，
+//   每个 texel 的世界方向 rd 是我自己算的、可验证的（写进 cube 再截图即可），
+//   于是「方位角 → 掩码 → 混合」每一步都能单独观测。
 // ===========================================================================
 RWTexture2DArray<float4> RWOutput;
 
 uint  CubeSize;
 float SkyTime;
+
+TextureCube  DefaultSkyCube;
+SamplerState DefaultSkySampler;
+float  DefaultSkyReady;
+float  DefaultSkyScale;
+float  RevealAngle;
+float  RevealSoftAngle;
+/** 擦除中心的水平朝向 = 两瓣的**旋转轴**（shader Y-up 空间，y 恒为 0） */
+float3 RevealCenter;
+/** 旋转轴绕 Axis3（相机右方向）转过的角度（弧度）：正 = 偏上，负 = 偏下 */
+float  RevealAxisTilt;
 
 // ===========================================================================
 // 编译期常量 —— 方案 v2 §3.1 数值参数表
@@ -376,6 +402,80 @@ float3 NTA_RenderStarNest(float3 dir, float t)
 }
 
 // ===========================================================================
+// 「UE 默认天空 → 星空」的擦除形状：绕「朝向那条线」旋转的两瓣
+//
+// 需求：从屏幕中心线开始，星空由中间向两侧展开；要像「一刀劈开」，上大下小。
+//
+// ★ 几何模型（西瓜比喻）
+//   把天空球沿**竖直経过方向向的大圆**切一刀（就是屏幕中心那条竖线所在的平面），
+//   然后让两瓣各自绕**「朝向那条线」（相机水平朝向 Fwd）**旋转分开。
+//
+//   关键点：旋转轴 = Fwd 是**水平的**，所以楔形的两个收束点（±Fwd）落在
+//   **地平线上**（正前方一个、正后方一个），而不是像上一版那样落在天顶。
+//   顶点在地平线 ⟹ 越往上越宽、越靠近地平线越窄 ⟹ **上大下小**是几何自带的，
+//   不需要任何高度剖面去"掰"。
+//
+//   上位版本用的是绕**竖直轴**旋转（轴 = Up），收束点在天顶，
+//   于是看起来像「有根轴钉在天顶、两边绕它扇开」。
+//
+// 数学：
+//   C    = RevealCenter                  // 相机水平朝向（水平，y=0）
+//   up   = (0,1,0)                       // 天顶
+//   axis = C*cosβ + up*sinβ              // 上面的「朝向线」再绕 Axis3 转过 β
+//   ref  = up*cosβ - C*sinβ              // ⟂axis 的参考方向（β=0 时就是天顶）
+//   rp   = rd - dot(rd, axis) * axis     // 投影到 ⟂axis 的平面
+//   h    = normalize(rp)
+//   phi  = acos(dot(h, ref))             // 0 = 天顶，90° = 地平线，180° = 天底
+//   mask = 1 - smoothstep(A - soft, A, phi)
+//
+// ★ 绕 Axis3 旋转（β）是什么
+//   Axis3 = cross(up, C) = 相机右方向，垂直于「Up 和 Fwd 张成的竖直平面」。
+//   让 axis 绕它旋转 ⟹ axis 和 ref 都还在那个竖直平面里，所以**刀口在屏幕上仍是竖线**，
+//   变的只是楔形的对称性：β>0 楔形偏上（顶点升到地平线以上），β<0 偏下（顶点沉到地平线以下）。
+//   β 不参与"填满"：A 到 90° 时上半球照样全亮，所以调 β 不会破坏 §11.2 的结论。
+//
+//   A = 0    → 只剩那条竖直切缝（一刀的"刀口"）
+//   A = 90°  → 整个上半球（地平线以上）全是星空 ⟹ 屏幕上已经完全铺满
+//   A = 180° → 整个球面（下半球也补完）
+// ===========================================================================
+float NTA_RevealMask(float3 rd)
+{
+	const float3 up = float3(0.0f, 1.0f, 0.0f);
+
+	// 相机水平朝向；退化时退回 +X，避免除零
+	const float3 center = (dot(RevealCenter, RevealCenter) > 1.0e-8f)
+		? normalize(RevealCenter)
+		: float3(1.0f, 0.0f, 0.0f);
+
+	// 绕 Axis3 = cross(up, center) 转过 RevealAxisTilt
+	const float cb = cos(RevealAxisTilt);
+	const float sb = sin(RevealAxisTilt);
+
+// 铰链(axis)保持朝前 —— 展开顶点留在地平线上；
+// ref 绕**视线轴 axis**在屏幕平面内旋转 RevealAxisTilt：
+//   AxisTilt = 0 时 ref = up（缝垂直）；非 0 时缝在屏幕里斜过来。
+// 之前把 axis 也一起在「前-上」平面里倒，那是朝深度方向倾斜，投影到屏幕上看不出斜。
+const float3 axis = normalize(center);
+const float3 rightV = normalize(cross(up, axis));
+const float3 ref  = normalize(up * cb - rightV * sb);
+
+	// 投影到 ⟂axis 的平面（= 刀口所在的竖直平面）
+	const float3 rp = rd - dot(rd, axis) * axis;
+	const float  rl = dot(rp, rp);
+	const float3 h  = (rl > 1.0e-8f) ? rp * rsqrt(rl) : ref;
+
+	// 0 = 最宽处所在一侧的中心，90° = 地平线（收束点），180° = 另一侧
+	const float phi = acos(clamp(dot(h, ref), -1.0f, 1.0f));
+
+	const float edge = clamp(RevealAngle, 0.0f, PI);
+	const float soft = max(RevealSoftAngle, 1.0e-4f);
+	const float e0   = max(edge - soft, 0.0f);
+	const float e1   = max(edge, e0 + 1.0e-4f);
+
+	return 1.0f - smoothstep(e0, e1, phi);
+}
+
+// ===========================================================================
 // 主函数
 // ===========================================================================
 
@@ -509,8 +609,23 @@ void MainCS(uint3 id : SV_DispatchThreadID)
 
 	float3 col = NTA_SkyColor(rd, NTA_RAY_ORIGIN, SkyTime);
 
+	// -----------------------------------------------------------------------
+	// 「默认天空 → 星空」擦除
+	//
+	// 这个 texel 存的是「世界方向 rdView 上的天空颜色」，所以默认天空也必须按
+	// rdView 去采 —— 采 rd 会左右上下都错位（rd 是 shader 的 Y-up 空间）。
+	// 注意 rdView 是「朝内」方向（texel 方向取负），这正是内容所对应的方向。
+	// -----------------------------------------------------------------------
+	if (DefaultSkyReady > 0.5f && RevealAngle < PI - 1.0e-3f)
+	{
+		const float3 colDefault = DefaultSkyCube.SampleLevel(DefaultSkySampler, rdView, 0).rgb * DefaultSkyScale;
+		const float  mask = NTA_RevealMask(rd);
+		col = lerp(colDefault, col, mask);
+	}
+
 	// 兜底：写进 RGBA16F 之前把 inf/NaN 挡掉（否则材质里就是彩色方块噪点）
-	col = clamp(col, 0.0f, 8.0f);
+	// 上限放宽到 64：默认天空是白天的 HDR 值，8 会把它压爆
+	col = clamp(col, 0.0f, 64.0f);
 	col = all(col == col) ? col : float3(0, 0, 0);
 
 	RWOutput[uint3(id.x, id.y, faceIndex)] = float4(col, 1.0f);

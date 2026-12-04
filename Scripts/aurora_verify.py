@@ -1,4 +1,4 @@
-﻿"""纯验证脚本：不做任何修改，只打开 Lvl_ThirdPerson、对准天空、截两张图、退出。
+"""纯验证脚本：不做任何修改，只打开 Lvl_ThirdPerson、对准天空、截两张图、退出。
 
 用来验证「关掉编辑器再打开」时星空是否依然在 —— 即验证已持久化的关卡状态，
 而不是验证安装脚本本身。
@@ -97,7 +97,7 @@ def on_tick(delta_seconds):
         elif frame == 350:
             shoot()
             log("截图 3（低头 / 地面雾）")
-        elif frame == 420 and not _state["done"]:
+        elif frame == 480 and not _state["done"]:
             _state["done"] = True
             log("验证结束，退出")
             unreal.SystemLibrary.quit_editor()
